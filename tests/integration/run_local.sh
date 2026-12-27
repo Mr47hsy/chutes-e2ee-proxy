@@ -56,8 +56,18 @@ if [ -z "${MOCK_HOST:-}" ]; then
     fi
 fi
 echo "containers will reach the mock at http://$MOCK_HOST:$MOCK_PORT"
+TRUST_JSON=$(curl -sf "http://127.0.0.1:$MOCK_PORT/_mock/trust")
+MOCK_INTEL_ROOT=$("$PYTHON" -c 'import json,sys; print(json.loads(sys.argv[1])["intel_root_ca_pem"])' "$TRUST_JSON")
+MOCK_GPU_ROOT=$("$PYTHON" -c 'import json,sys; print(json.loads(sys.argv[1])["gpu_root_ca_pem"])' "$TRUST_JSON")
+MOCK_NRAS_SHA256=$("$PYTHON" -c 'import json,sys; print(json.loads(sys.argv[1])["nras_inter_sha256"])' "$TRUST_JSON")
+
 COMMON=(-e "API_BASE=http://$MOCK_HOST:$MOCK_PORT"
         -e "MODELS_BASE=http://$MOCK_HOST:$MOCK_PORT"
+        -e "E2EE_ATTEST_PCS_URL=http://$MOCK_HOST:$MOCK_PORT"
+        -e "E2EE_ATTEST_NRAS_URL=http://$MOCK_HOST:$MOCK_PORT"
+        -e "E2EE_ATTEST_ROOT_CA_PEM=$MOCK_INTEL_ROOT"
+        -e "E2EE_ATTEST_GPU_ROOT_CA_PEM=$MOCK_GPU_ROOT"
+        -e "E2EE_ATTEST_NRAS_INTERMEDIATE_SHA256=$MOCK_NRAS_SHA256"
         -e LOG_LEVEL=info)
 
 echo "=== proxies ($IMAGE) ==="

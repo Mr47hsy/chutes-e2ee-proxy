@@ -296,11 +296,11 @@ def test_observe_mode_verifies_and_allows():
 
 @pytest.mark.skipif(not PROXY_ENFORCE, reason="PROXY_ENFORCE_URL not set")
 def test_enforce_rejects_key_substitution():
+    import time
     with client(PROXY_ENFORCE) as c:
         r = chat(c, "enforce ok")
         assert r.status_code == 200, r.text
         mock_config(attest_all_bad=True)
-        import time
         time.sleep(1.5)  # E2EE_ATTEST_TTL=1 on the enforce proxy
         r = chat(c, "enforce bad")
         assert r.status_code == 502, r.text
@@ -308,6 +308,59 @@ def test_enforce_rejects_key_substitution():
         mock_config(attest_all_bad=False)
         time.sleep(1.5)
         r = chat(c, "enforce ok again")
+        assert r.status_code == 200, r.text
+
+
+@pytest.mark.skipif(not PROXY_ENFORCE, reason="PROXY_ENFORCE_URL not set")
+def test_enforce_rejects_forged_quote_signature():
+    """Security Issue #1: structural TDX quote with forged ECDSA signature must fail closed."""
+    import time
+    with client(PROXY_ENFORCE) as c:
+        time.sleep(1.2)
+        r = chat(c, "before forge")
+        assert r.status_code == 200, r.text
+        mock_config(attest_forge_quote_sig=True)
+        time.sleep(1.5)
+        r = chat(c, "forged dcap quote")
+        assert r.status_code == 502, r.text
+        assert "attestation failed" in r.json()["error"]["message"].lower()
+        mock_config(attest_forge_quote_sig=False)
+        time.sleep(1.5)
+        r = chat(c, "after forge reset")
+        assert r.status_code == 200, r.text
+
+
+@pytest.mark.skipif(not PROXY_ENFORCE, reason="PROXY_ENFORCE_URL not set")
+def test_enforce_rejects_unpinned_mrtd_and_rtmr():
+    """Security Issue #2: validly signed TDX quote with unapproved MRTD/RTMR2 must fail closed by default."""
+    import time
+    with client(PROXY_ENFORCE) as c:
+        time.sleep(1.2)
+        mock_config(attest_unpinned_mrtd=True)
+        time.sleep(1.5)
+        r = chat(c, "backdoored vm image")
+        assert r.status_code == 502, r.text
+        assert "attestation failed" in r.json()["error"]["message"].lower()
+        mock_config(attest_unpinned_mrtd=False)
+        time.sleep(1.5)
+        r = chat(c, "approved vm image")
+        assert r.status_code == 200, r.text
+
+
+@pytest.mark.skipif(not PROXY_ENFORCE, reason="PROXY_ENFORCE_URL not set")
+def test_enforce_rejects_failed_gpu_nras_verdict():
+    """NVIDIA GPU NRAS verdict failure must reject the instance even when TDX quote passes."""
+    import time
+    with client(PROXY_ENFORCE) as c:
+        time.sleep(1.2)
+        mock_config(attest_bad_gpu=True)
+        time.sleep(1.5)
+        r = chat(c, "bad gpu verdict")
+        assert r.status_code == 502, r.text
+        assert "attestation failed" in r.json()["error"]["message"].lower()
+        mock_config(attest_bad_gpu=False)
+        time.sleep(1.5)
+        r = chat(c, "good gpu verdict")
         assert r.status_code == 200, r.text
 
 

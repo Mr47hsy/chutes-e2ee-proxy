@@ -61,6 +61,8 @@ function _M.health()
         status = "ok",
         route_mode = config.ROUTE_MODE,
         attestation = config.ATTEST_MODE,
+        gpu_attestation = config.ATTEST_GPU_MODE,
+        measurements_pinned = (config.ATTEST_MEASUREMENTS ~= "off" or config.ATTEST_MRTD ~= ""),
         native = crypto.build_info(),
     }))
 end
@@ -83,6 +85,19 @@ function _M.init_worker()
                  "Set E2EE_ATTEST=enforce once 'attestation OK' appears in the logs.")
     elseif config.ATTEST_MODE == "off" then
         log.warn("E2EE_ATTEST=off: instance public keys are trusted without attestation.")
+    else
+        if config.ATTEST_ALLOW_UNPINNED then
+            log.warn("E2EE_ATTEST_ALLOW_UNPINNED=true: unpinned TDX MRTD/RTMR measurements are accepted.")
+        end
+        if config.ATTEST_GPU_MODE == "off" then
+            log.warn("E2EE_ATTEST_GPU=off: NVIDIA GPU hardware attestation is disabled.")
+        end
+        if not config.ATTEST_REQUIRE_COLLATERAL or config.ATTEST_PCS_URL == "off" then
+            log.warn("Intel PCS collateral/CRL enforcement is relaxed; revoked PCKs or stale TCBs may pass.")
+        end
+        if config.ATTEST_ROOT_CA_PEM or config.ATTEST_GPU_ROOT_CA_PEM or config.ATTEST_NRAS_INTERMEDIATE_SHA256 then
+            log.warn("Custom attestation trust-anchor override active (for testing only).")
+        end
     end
     if config.ALLOW_PLAINTEXT then
         log.warn("ALLOW_PLAINTEXT=true: port 80 serves the API without TLS; API keys travel in cleartext. ",

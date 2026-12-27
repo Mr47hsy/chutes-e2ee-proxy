@@ -15,6 +15,11 @@
     e2ee_gzip_compress;
     e2ee_gzip_decompress;
     e2ee_random_bytes;
+    e2ee_verify_tdx_quote;
+    e2ee_verify_intel_pcs_jws;
+    e2ee_verify_responder_sig;
+    e2ee_verify_gpu_cert_chain;
+    e2ee_verify_nras_jwt;
   local:
     *;
 };
