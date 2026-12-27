@@ -168,7 +168,7 @@ fi
 # Banner
 # ---------------------------------------------------------------------------
 log "user=$(id -un 2>/dev/null || id -u) tls=$TLS_MODE server_name=$SERVER_NAME log_level=$LOG_LEVEL max_body=$MAX_BODY_SIZE"
-log "route_mode=${ROUTE_MODE:-balanced} attestation=${E2EE_ATTEST:-enforce} api_base=${API_BASE:-https://api.chutes.ai} models_base=$MODELS_BASE resolvers='$RESOLVERS'"
+log "route_mode=${ROUTE_MODE:-balanced} attestation=${E2EE_ATTEST:-enforce} gpu_attest=${E2EE_ATTEST_GPU:-nras} api_base=${API_BASE:-https://api.chutes.ai} models_base=$MODELS_BASE resolvers='$RESOLVERS'"
 if [ "$ALLOW_PLAINTEXT" = true ]; then
     cat >&2 <<EOF
 [entrypoint] ******************************************************************
@@ -182,6 +182,9 @@ fi
 case "${E2EE_ATTEST:-enforce}" in
     observe) warn "E2EE_ATTEST=observe: attestation results are logged but not enforced (see README)." ;;
     off)     warn "E2EE_ATTEST=off: instance keys are trusted without attestation." ;;
+esac
+case "$(echo "${E2EE_ATTEST_ALLOW_UNPINNED:-false}" | tr '[:upper:]' '[:lower:]')" in
+    true|1|yes|on) warn "E2EE_ATTEST_ALLOW_UNPINNED=true: unpinned TDX MRTD/RTMR measurements are accepted." ;;
 esac
 
 NGINX_ARGS=(-p "$OPENRESTY_PREFIX" -c "$RUNTIME_DIR/nginx.conf" -e /dev/stderr)

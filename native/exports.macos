@@ -13,3 +13,8 @@ _e2ee_chacha20_open
 _e2ee_gzip_compress
 _e2ee_gzip_decompress
 _e2ee_random_bytes
+_e2ee_verify_tdx_quote
+_e2ee_verify_intel_pcs_jws
+_e2ee_verify_responder_sig
+_e2ee_verify_gpu_cert_chain
+_e2ee_verify_nras_jwt

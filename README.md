@@ -16,7 +16,7 @@ replaces both with an open native library and standard TLS, and adds:
 | Build | `docker build .` works with nothing but this repository; native crypto is plain C on OpenSSL + zlib + vendored PQClean ML-KEM-768, with NIST/RFC self-tests as a build gate |
 | Image | `openresty/openresty:1.31.1.1-bookworm` base, 109 MB final image instead of ~500 MB on the upstream jammy base; an Alpine variant (`Dockerfile.alpine`, 182 MB) is one flag away |
 | Routing | Instance selection modes `agent` / `balanced` / `performance` / `default`, per-request `X-Route-Mode` header, automatic failover |
-| Security | TEE attestation of instance keys (observe/enforce), CORS allowlist, no API-key fragments in logs, unprivileged container user, HKDF/AEAD/gzip via OpenSSL |
+| Security | Full hardware TEE attestation (Intel DCAP ECDSA-P256 quote + PCK chain + Intel PCS CRL/TCB/QE Identity + responder proof + NVIDIA GPU/NRAS ES384 JWTs), locked reproducible-build `MRTD`/`RTMR0..3` measurements by default, CORS allowlist, no API-key fragments in logs, unprivileged container user, HKDF/AEAD/gzip via OpenSSL |
 | Operations | `/metrics` (Prometheus), `X-Request-Id`, structured 413, 64 MB bodies, 15-minute read timeout, health check |
 | Hardening | Optional plaintext HTTP listener for local tooling, with explicit opt-in |
 
@@ -149,58 +149,80 @@ they double billing.
 ## Attestation
 
 Upstream encrypted to whatever public key the discovery endpoint returned.
-Nothing checked that the key was generated inside a genuine TD, so a
-compromised discovery service could substitute its own key and read every
-prompt while all client-side checks still passed.
+Nothing checked that the key was generated inside a genuine, approved TD, so a
+compromised control plane (`api.chutes.ai`) could either forge a structural
+632-byte TDX quote around its own ML-KEM keypair (MITM) or deploy a backdoored
+VM image whose quote carried a valid Intel signature over unapproved
+`MRTD`/`RTMR0..3` measurements.
 
-This fork fetches a TDX quote for each instance key and verifies:
+This fork runs a full **6-stage hardware attestation pipeline** (`libe2ee_proxy.so`
+on OpenSSL 3 + `lua/e2ee_attest.lua`, no external sidecar) for each instance key:
 
-1. `report_data[0:32] == SHA256(nonce ‖ e2e_pubkey)` with a fresh 32-byte
-   client nonce (defeats key substitution and quote replay by itself),
-2. the TD debug bit is clear,
-3. `MRTD` / `RTMR0-3` match `E2EE_ATTEST_MRTD` / `E2EE_ATTEST_RTMR*` when set,
-4. the quote header is a well-formed TDX quote (v4/v5, ECDSA-P256, tee 0x81).
+1. **Intel DCAP TDX Quote v4/v5 hardware signature & PCK chain**: verifies the
+   quote's ECDSA-P256 attestation-key signature, Quoting Enclave (`TD_QE`)
+   report signature, Intel `TD_QE` enclave identity (`MRSIGNER`, `ISVPRODID=2`,
+   non-debug attributes), attestation-key binding in `QE.report_data`, PCK X.509
+   certificate chain up to the pinned **Intel SGX Root CA** (never trusting
+   quote-embedded roots), and the SGX PCK ASN.1 extension (`1.2.840.113741.1.13.1`,
+   `FMSPC`/`CPUSVN`/`PCESVN`).
+2. **Intel PCS v4 collateral & revocation**: fetches and caches Intel Root CA +
+   PCK CA DER CRLs (enforcing `X509_V_FLAG_CRL_CHECK_ALL`), verifies ECDSA-P256
+   signatures and `Intel SGX TCB Signing` chains on `tcbInfo` and
+   `enclaveIdentity`, checks collateral freshness, matches TDX Module
+   (`TDX_%02X`) and platform SVNs, and enforces `UpToDate` TCB status by default
+   (`E2EE_ATTEST_ALLOW_TCB_ADVISORIES=true` optionally permits non-revoked
+   advisory states; `OutOfDate` and `Revoked` are always rejected).
+3. **TD debug & reserved bits**: rejects TDs with `td_attributes` debug (`TUD`)
+   or reserved MBZ bits set.
+4. **Locked reproducible-build `MRTD` & `RTMR0..3` measurements**: enforces
+   both the pinned Chutes TDVF `E2EE_ATTEST_MRTD`
+   (`261ce538b435e2d0e85fc97e254bc99154c507b7a8e13d59b69f8532384f1d0bfaadfddf3fccc6e0a411203840bbee8d`)
+   and the bundled `(MRTD, RTMR0, RTMR1, RTMR2, RTMR3)` manifest in
+   `conf/tdx_measurements.json` by default. Clearing both fails closed unless
+   `E2EE_ATTEST_ALLOW_UNPINNED=true` is explicitly set.
+5. **Nonce, public-key, workload & responder binding**:
+   - VM images `< 1.6.0`: `report_data[0:32] == SHA256(nonce_hex ‖ e2e_pubkey_b64)`.
+   - VM images `>= 1.6.0`: enforces workload-bound
+     `report_data[0:32] == SHA256(SHA256(nonce_hex ‖ e2e_pubkey_b64) ‖ image_digest ‖ SHA256(chute_id) ‖ SHA256(config_id) ‖ SHA256(gpu_evidence_raw) ‖ SHA256(nvswitch_evidence_raw))`
+     with `workload.chute_id == chute_id` (downgrade to unbound is rejected).
+   - Responder key-possession: verifies `report_data[32:64] == SHA256(SPKI(certificate))`
+     and verifies the responder's RSA/ECDSA-SHA256 `signature` over `attested_body`
+     matching the fresh `nonce`, `quote`, `gpu_evidence`, and `workload`.
+6. **NVIDIA GPU hardware attestation**: verifies every GPU's PEM X.509 device
+   certificate chain up to the pinned **NVIDIA Device Identity CA** (enforcing
+   distinct physical devices and matching GPU architecture/count against the
+   TDX measurement row), then submits the evidence with
+   `nonce = SHA256(nonce_hex ‖ e2e_pubkey_b64)` to **NVIDIA NRAS**
+   (`/v4/attest/gpu`) and verifies the returned ES384 EAT JWTs against NVIDIA's
+   JWKS `x5c` chain anchored to pinned NVIDIA NRAS Intermediate CAs
+   (`secboot=true`, `dbgstat=disabled`, `measres=success`, RIM signatures/chains
+   valid).
 
-**Not verified: the quote's ECDSA signature and the PCK certificate chain.**
-That needs Intel DCAP QVL, which is not in the image. Consequence: an attacker
-who controls the API *and* can forge quotes still wins; one who can only swap
-the public key does not. Pinning measurements obtained from an out-of-band
-DCAP verification closes most of the remaining gap.
+The primary evidence endpoint is `GET /chutes/{chute_id}/evidence?nonce=<32 bytes hex>`:
 
-Confirmed against the live API (2026-09-14): the evidence endpoint is
-`GET /chutes/{chute_id}/evidence?nonce=<32 bytes hex>` and returns
-
-```
-{ "evidence": [ { "instance_id": "...", "quote": "<base64 TDX quote v4>",
+```json
+{ "evidence": [ { "instance_id": "...", "tee_type": "tdx", "quote": "<base64 TDX quote v4>",
                   "certificate": "...", "signature": "...", "attested_body": "...",
-                  "gpu_evidence": [ { "arch": "BLACKWELL", "certificate": "...", "evidence": "..." } ] } ],
+                  "workload": { "chute_id": "...", "config_id": "...", "image_digest": "sha256:..." },
+                  "gpu_evidence": [ { "arch": "BLACKWELL", "certificate": "...", "evidence": "..." } ],
+                  "gpu_evidence_raw": "[...]", "nvswitch_evidence_raw": "[]" } ],
   "failed_instance_ids": [] }
 ```
 
-with `report_data[0:32] = SHA256(nonce_hex ‖ e2e_pubkey_base64)`. The entry
-whose `instance_id` matches the chosen instance is used (falling back to any
-quote in the document that binds our nonce to that key). Not verified today,
-in addition to the quote signature and PCK chain: the per-entry
-`signature`/`certificate` over `attested_body`, and the NVIDIA GPU evidence.
-Both are candidates for a follow-up once their formats are documented.
-
-- `E2EE_ATTEST=enforce` (default): instances that fail are rejected (up to
-  three are tried per request) and the request returns
-  `502 TEE attestation failed`. Verifications are cached per instance key
-  for `E2EE_ATTEST_TTL` (600 s).
+- `E2EE_ATTEST=enforce` (default): instances that fail any stage are rejected
+  (up to three are tried per request) and the request returns
+  `502 TEE attestation failed`. Verifications are cached per instance key for
+  `E2EE_ATTEST_TTL` (600 s).
 - `E2EE_ATTEST=observe`: runs every check, logs `attestation OK …` or
-  `ATTESTATION FAILED (observe mode, request allowed)` with the response
-  shape, never rejects; failures are cached for `E2EE_ATTEST_FAIL_TTL`
-  (300 s). Use it when investigating a schema change.
+  `ATTESTATION FAILED (observe mode, request allowed)`, never rejects; failures
+  are cached for `E2EE_ATTEST_FAIL_TTL` (300 s).
 - `E2EE_ATTEST_URLS` overrides the endpoint candidates (templates with
-  `{api}`, `{chute_id}`, `{instance_id}`, `{nonce_hex}`); the quote is
-  located structurally so field names do not matter, and several
-  nonce/pubkey encodings are tried for the binding (a match proves the quote
-  was made for this nonce and key, so trying several does not weaken it).
-- `E2EE_ATTEST=off` disables it.
+  `{api}`, `{chute_id}`, `{instance_id}`, `{nonce_hex}`).
+- `E2EE_ATTEST=off` disables attestation.
 
 Also note that `confidential_compute` in `/v1/models` is self-reported by the
-API; attestation is what actually ties the key to a TD.
+API; hardware attestation + pinned measurements are what actually tie the key to
+an authentic, unmodified TD and GPU enclave.
 
 ## Plaintext HTTP, CORS and what is (not) encrypted
 
@@ -235,7 +257,18 @@ API; attestation is what actually ties the key to a TD.
 | `PIN_INSTANCE_ID` | – | diagnostics: force one instance |
 | `PERF_EWMA_ALPHA`, `PERF_HALF_LIFE_S`, `PERF_COLD_START_S` | `0.3`, `300`, `0.5` | performance-mode scoring |
 | `E2EE_ATTEST` | `enforce` | `enforce`, `observe`, `off` |
-| `E2EE_ATTEST_MRTD`, `E2EE_ATTEST_RTMR0..3` | – | hex allowlist (empty = accept any) |
+| `E2EE_ATTEST_MEASUREMENTS` | `conf/tdx_measurements.json` | path to pinned `(MRTD, RTMR0..3)` manifest (`off` to rely solely on explicit register pins) |
+| `E2EE_ATTEST_MRTD` | pinned Chutes TDVF `261ce538…` | comma-separated 96-hex SHA-384 `MRTD` allowlist (`any` only when `E2EE_ATTEST_ALLOW_UNPINNED=true` or manifest set) |
+| `E2EE_ATTEST_RTMR0..3` | – (pinned via manifest) | optional additional 96-hex SHA-384 `RTMR0`..`RTMR3` register filters |
+| `E2EE_ATTEST_ALLOW_UNPINNED` | `false` | allow running with both manifest and register pins disabled (do not enable in production) |
+| `E2EE_ATTEST_PCS_URL` | `https://api.trustedservices.intel.com` | Intel PCS v4 base URL for CRLs, TCB Info, and `TD_QE` Identity |
+| `E2EE_ATTEST_COLLATERAL_TTL` | `3600` | Intel PCS collateral cache TTL (s) |
+| `E2EE_ATTEST_REQUIRE_COLLATERAL` | `true` | fail closed when Intel PCS collateral cannot be fetched/verified |
+| `E2EE_ATTEST_ALLOW_TCB_ADVISORIES` | `false` | accept non-revoked advisory TCB statuses (`SWHardeningNeeded` / `ConfigurationNeeded`) |
+| `E2EE_ATTEST_REQUIRE_RESPONDER_SIG` | `true` | require responder X.509 SPKI binding in `report_data[32:64]` + `attested_body` signature |
+| `E2EE_ATTEST_GPU` | `nras` | NVIDIA GPU attestation mode: `nras` (cert chain + NRAS ES384 JWTs), `cert` (offline cert chain only), `off` |
+| `E2EE_ATTEST_NRAS_URL` | `https://nras.attestation.nvidia.com` | NVIDIA NRAS base URL |
+| `E2EE_ATTEST_JWKS_TTL` | `1800` | NVIDIA NRAS JWKS cache TTL (s) |
 | `E2EE_ATTEST_TTL` / `E2EE_ATTEST_FAIL_TTL` | `600` / `300` | cache of successful / observed-failed verifications (s) |
 | `E2EE_ATTEST_URLS` | built-in candidates | endpoint templates |
 | `E2EE_ATTEST_ALLOW_DEBUG_TD` | `false` | accept debug-mode TDs (do not) |
@@ -306,21 +339,22 @@ Every request uses a fresh ephemeral keypair (forward secrecy).
 
 ```
 native/           C library: e2ee_proxy_api.c (OpenSSL HKDF/AEAD, zlib gzip,
-                  getrandom), mlkem/ (vendored PQClean FIPS 203 ML-KEM-768),
-                  selftest.c + selftest_kat.h (NIST ACVP, RFC 5869, RFC 8439,
-                  Wycheproof vectors), build.sh
+                  getrandom), e2ee_attest_verify.c (OpenSSL Intel DCAP TDX Quote
+                  v4/v5, Intel PCS JWS/CRL, responder SPKI/sig, NVIDIA GPU chain
+                  & NRAS ES384 JWT verifiers), mlkem/ (vendored PQClean FIPS 203
+                  ML-KEM-768), selftest.c + selftest_kat.h, build.sh
 lua/              OpenResty modules; lua/resty/ is vendored lua-resty-http 0.17.2
-conf/             nginx.conf.template + locations.inc.template (rendered by entrypoint.sh)
-tests/unit/       pure-Lua tests with an ngx mock (run: tests/unit/run.sh)
-tests/integration mock_upstream.py (independent Python implementation of the
-                  server side, kyber-py + cryptography) and pytest suite
+conf/             nginx.conf.template, locations.inc.template, tdx_measurements.json
+tests/unit/       Lua + FFI unit tests with an ngx mock (run: tests/unit/run.sh)
+tests/integration mock_upstream.py (independent Python E2EE + DCAP/PCS/NRAS PKI
+                  implementation, kyber-py + cryptography) and pytest suite
 ```
 
 Local checks without Docker:
 
 ```bash
 cd native && ./build.sh --selftest         # needs a C compiler, OpenSSL headers, zlib
-tests/unit/run.sh                          # needs luajit
+tests/unit/run.sh                          # needs luajit (uses native/out/libe2ee_proxy.so)
 ```
 
 Integration tests need the built image and a Python environment; the runner
@@ -391,9 +425,13 @@ images are `linux/amd64`.
 
 ## Known limitations / follow-ups
 
-- Attestation: the TDX quote signature and PCK chain, the per-entry
-  `signature`/`certificate`, and the GPU evidence are not verified (a DCAP
-  QVL / NVIDIA NRAS sidecar or an in-`.so` verifier would close this).
+- Attestation: when upgrading to new Chutes confidential VM releases whose
+  reproducible `(MRTD, RTMR0..3)` digests are not yet in the bundled
+  `conf/tdx_measurements.json`, update the manifest (or point
+  `E2EE_ATTEST_MEASUREMENTS` at an updated JSON file verified from reproducible
+  guest builds). Multi-GPU NVSwitch raw evidence is hash-bound via TDX
+  `report_data[0:32]` and responder `attested_body` on `>= 1.6.0` images; active
+  NRAS `/v4/attest/switch` verification can be added for NVSwitch topologies.
 - Nonce batches are fetched synchronously when they expire (about one extra
   round trip when requests are more than ~55 s apart); background prefetch
   is a possible follow-up.

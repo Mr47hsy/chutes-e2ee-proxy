@@ -11,10 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install LuaJIT + luacheck
+      - name: Install LuaJIT, luacheck and native build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends luajit lua-check
+          sudo apt-get install -y --no-install-recommends luajit lua-check gcc libc6-dev libssl-dev zlib1g-dev binutils
+
+      - name: Build libe2ee_proxy.so for FFI attestation unit tests
+        run: cd native && CC=gcc ./build.sh
 
       - name: LuaJIT syntax check (luajit -bl)
         run: |
@@ -27,7 +30,7 @@ jobs:
       - name: luacheck
         run: luacheck lua tests --no-color
 
-      - name: Unit tests (pure Lua, ngx mocked)
+      - name: Unit tests (Lua + FFI DCAP quote verification, ngx mocked)
         run: tests/unit/run.sh
 
   native:
@@ -81,13 +84,22 @@ jobs:
           HOST_IP=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
           echo "mock upstream reachable from containers at $HOST_IP:9100"
           curl -sf "http://$HOST_IP:9100/_mock/stats" >/dev/null || echo "::warning::mock not reachable via $HOST_IP from the host (may still work from containers)"
-          COMMON="-e API_BASE=http://$HOST_IP:9100 \
-                  -e MODELS_BASE=http://$HOST_IP:9100 \
-                  -e LOG_LEVEL=info"
-          docker run -d --name proxy-observe -p 8443:443 $COMMON -e E2EE_ATTEST=observe e2ee-proxy:ci
-          docker run -d --name proxy-enforce -p 8444:443 $COMMON \
+          TRUST_JSON=$(curl -sf http://127.0.0.1:9100/_mock/trust)
+          MOCK_INTEL_ROOT=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["intel_root_ca_pem"])' "$TRUST_JSON")
+          MOCK_GPU_ROOT=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gpu_root_ca_pem"])' "$TRUST_JSON")
+          MOCK_NRAS_SHA256=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["nras_inter_sha256"])' "$TRUST_JSON")
+          COMMON=(-e "API_BASE=http://$HOST_IP:9100"
+                  -e "MODELS_BASE=http://$HOST_IP:9100"
+                  -e "E2EE_ATTEST_PCS_URL=http://$HOST_IP:9100"
+                  -e "E2EE_ATTEST_NRAS_URL=http://$HOST_IP:9100"
+                  -e "E2EE_ATTEST_ROOT_CA_PEM=$MOCK_INTEL_ROOT"
+                  -e "E2EE_ATTEST_GPU_ROOT_CA_PEM=$MOCK_GPU_ROOT"
+                  -e "E2EE_ATTEST_NRAS_INTERMEDIATE_SHA256=$MOCK_NRAS_SHA256"
+                  -e LOG_LEVEL=info)
+          docker run -d --name proxy-observe -p 8443:443 "${COMMON[@]}" -e E2EE_ATTEST=observe e2ee-proxy:ci
+          docker run -d --name proxy-enforce -p 8444:443 "${COMMON[@]}" \
             -e E2EE_ATTEST=enforce -e E2EE_ATTEST_TTL=1 -e E2EE_ATTEST_FAIL_TTL=0 e2ee-proxy:ci
-          docker run -d --name proxy-small -p 8445:443 $COMMON -e E2EE_ATTEST=observe -e MAX_BODY_SIZE=1m e2ee-proxy:ci
+          docker run -d --name proxy-small -p 8445:443 "${COMMON[@]}" -e E2EE_ATTEST=observe -e MAX_BODY_SIZE=1m e2ee-proxy:ci
           for p in 8443 8444 8445; do
             for i in $(seq 1 30); do curl -skf https://127.0.0.1:$p/health >/dev/null && break; sleep 1; done
             curl -skf https://127.0.0.1:$p/health

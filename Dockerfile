@@ -50,7 +50,7 @@ RUN ldd /usr/local/openresty/lib/libe2ee_proxy.so \
     && ! ldd /usr/local/openresty/lib/libe2ee_proxy.so | grep -q "not found"
 
 COPY lua/ /usr/local/openresty/lua/
-COPY conf/nginx.conf.template conf/locations.inc.template /usr/local/openresty/nginx/conf/
+COPY conf/nginx.conf.template conf/locations.inc.template conf/tdx_measurements.json /usr/local/openresty/nginx/conf/
 COPY entrypoint.sh /entrypoint.sh
 
 RUN chmod +x /entrypoint.sh \

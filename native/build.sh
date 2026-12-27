@@ -107,7 +107,8 @@ done
 
 compile "$SCRIPT_DIR/randombytes.c" "$OBJ_DIR/randombytes.o"
 compile "$SCRIPT_DIR/e2ee_proxy_api.c" "$OBJ_DIR/e2ee_proxy_api.o" "$BACKEND_DEFINE"
-OBJS+=("$OBJ_DIR/randombytes.o" "$OBJ_DIR/e2ee_proxy_api.o")
+compile "$SCRIPT_DIR/e2ee_attest_verify.c" "$OBJ_DIR/e2ee_attest_verify.o"
+OBJS+=("$OBJ_DIR/randombytes.o" "$OBJ_DIR/e2ee_proxy_api.o" "$OBJ_DIR/e2ee_attest_verify.o")
 
 # shellcheck disable=SC2086
 "$CC" $SHARED_FLAGS -o "$OUT_DIR/$SO_NAME" "${OBJS[@]}" $LDLIBS
@@ -122,7 +123,9 @@ ls -la "$OUT_DIR/$SO_NAME"
 # Export check: every symbol the Lua cdef needs must be present.
 EXPECTED="e2ee_init e2ee_build_info e2ee_get_cert_der e2ee_get_intermediate_der e2ee_get_root_der \
 e2ee_get_privkey_der e2ee_mlkem_keygen e2ee_mlkem_encapsulate e2ee_mlkem_decapsulate e2ee_hkdf_sha256 \
-e2ee_chacha20_seal e2ee_chacha20_open e2ee_gzip_compress e2ee_gzip_decompress e2ee_random_bytes"
+e2ee_chacha20_seal e2ee_chacha20_open e2ee_gzip_compress e2ee_gzip_decompress e2ee_random_bytes \
+e2ee_verify_tdx_quote e2ee_verify_intel_pcs_jws e2ee_verify_responder_sig e2ee_verify_gpu_cert_chain \
+e2ee_verify_nras_jwt"
 if [ "$UNAME" = "Darwin" ]; then
     SYMS="$(nm -gU "$OUT_DIR/$SO_NAME" | awk '{print $3}' | sed 's/^_//')"
 else
